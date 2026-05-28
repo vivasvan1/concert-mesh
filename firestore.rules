@@ -12,7 +12,22 @@ service cloud.firestore {
 
     match /users/{uid} {
       allow read: if isOwner(uid);
-      allow create, update: if isOwner(uid);
+      allow create, update: if isOwner(uid) &&
+        request.resource.data.phoneNumber == request.auth.token.phone_number;
+    }
+
+    match /phoneDirectory/{phoneNumber} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+        request.auth.token.phone_number == phoneNumber &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.phoneNumber == phoneNumber;
+      allow update: if isSignedIn() &&
+        request.auth.token.phone_number == phoneNumber &&
+        resource.data.uid == request.auth.uid &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.phoneNumber == phoneNumber;
+      allow delete: if false;
     }
 
     match /friendRequests/{requestId} {

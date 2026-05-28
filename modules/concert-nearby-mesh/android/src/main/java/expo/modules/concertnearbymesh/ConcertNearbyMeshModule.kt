@@ -1,8 +1,11 @@
 package expo.modules.concertnearbymesh
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.tasks.Task
 import com.google.android.gms.nearby.Nearby
@@ -77,8 +80,14 @@ class ConcertNearbyMeshModule : Module() {
       appContext.reactContext != null
     }
 
+    AsyncFunction("debugLog") { message: String ->
+      Log.i(MODULE_NAME, message)
+      return@AsyncFunction Unit
+    }
+
     AsyncFunction("startSession") { eventId: String, userId: String, alias: String ->
       Log.i(MODULE_NAME, "startSession eventId=$eventId userId=$userId alias=$alias")
+      logPermissionSnapshot("startSession")
       // Rebuilding the session from scratch keeps endpoint caches aligned with
       // the currently selected event and user identity.
       stopActiveSession()
@@ -374,6 +383,36 @@ class ConcertNearbyMeshModule : Module() {
     }
 
     emitPeersChanged()
+  }
+
+  private fun logPermissionSnapshot(source: String) {
+    val context = appContext.reactContext
+    if (context == null) {
+      Log.i(MODULE_NAME, "permissionSnapshot source=$source reactContext=false")
+      return
+    }
+
+    val permissions = mutableListOf(
+      Manifest.permission.ACCESS_COARSE_LOCATION,
+      Manifest.permission.ACCESS_FINE_LOCATION,
+      Manifest.permission.BLUETOOTH,
+      Manifest.permission.BLUETOOTH_ADMIN,
+    )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+      permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+      permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+    }
+    permissions.add(Manifest.permission.NFC)
+
+    val statuses = permissions.joinToString(",") { permission ->
+      val granted = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+      "$permission=$granted"
+    }
+    Log.i(MODULE_NAME, "permissionSnapshot source=$source sdk=${Build.VERSION.SDK_INT} $statuses")
   }
 
   private fun emitPeersChanged() {

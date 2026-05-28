@@ -1,6 +1,7 @@
 import {
   getConcertNearbyMeshModule,
   isConcertNearbyMeshAvailable,
+  logConcertNearbyDebug,
 } from "./ConcertNearbyMeshModule";
 import type { MeshTransport, TransportRuntimeContext } from "./Transport";
 import type {
@@ -53,19 +54,19 @@ export class AndroidNearbyTransport implements MeshTransport {
           const envelope = JSON.parse(event.envelopeJson) as RelayEnvelope;
           for (const listener of this.envelopeListeners) {
             listener(envelope);
-          }
-        } catch {
-          console.warn("[ConcertNearbyMesh] invalid envelope payload");
+        }
+      } catch {
+          logConcertNearbyDebug("[NEARBY] invalid-envelope-payload");
           this.emitConnection("error", "Received an invalid nearby envelope.");
         }
       }),
     ];
 
-    console.info(
-      "[ConcertNearbyMesh] startSession",
-      context.event.id,
-      context.user.phoneNumberDisplay,
-    );
+    logConcertNearbyDebug("[NEARBY] start-session", {
+      eventId: context.event.id,
+      userId: context.user.id,
+      alias: context.user.phoneNumberDisplay,
+    });
     await module.startSession(
       context.event.id,
       context.user.id,
@@ -100,7 +101,7 @@ export class AndroidNearbyTransport implements MeshTransport {
       throw new Error("Android nearby transport is unavailable in this build.");
     }
 
-    console.info("[ConcertNearbyMesh] sendEnvelope", envelope.id);
+    logConcertNearbyDebug("[NEARBY] send-envelope", { envelopeId: envelope.id });
     await module.sendEnvelope(JSON.stringify(envelope));
   }
 
