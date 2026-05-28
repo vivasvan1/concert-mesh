@@ -13,6 +13,7 @@ import {
   TextInput,
   View,
   ActivityIndicator,
+  FlatList,
 } from "react-native";
 
 import { RelayDebugPanel } from "../components/RelayDebugPanel";
@@ -22,6 +23,7 @@ import {
   requestPhoneOtp,
   type PhoneConfirmationResult,
 } from "../services/firebase/FirebasePhoneAuthService";
+import { logConcertNearbyDebug } from "../services/mesh/ConcertNearbyMeshModule";
 import { getPlatformCapabilities } from "../services/platform/capabilities";
 import { useAppState } from "../state/AppContext";
 import type {
@@ -29,6 +31,7 @@ import type {
   DeliveryState,
   DeviceContact,
   FriendProfile,
+  TransportPeer,
 } from "../types/domain";
 import { formatTimeLabel, minutesAgo } from "../utils/date";
 import {
@@ -39,6 +42,11 @@ import {
 } from "../utils/phone";
 
 type TabKey = "chats" | "discover";
+type NewChatRow =
+  | { kind: "manual"; phoneNumber: string }
+  | { kind: "friend"; friend: FriendProfile }
+  | { kind: "contact"; contact: DeviceContact }
+  | { kind: "peer"; peer: TransportPeer };
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "chats", label: "Chats" },
@@ -107,6 +115,12 @@ function getNearbyServiceLine(
   }
 
   if (transportConnectionState === "connected") {
+    if (nearbyPermissionState !== "granted") {
+      return relayServerUrl.trim()
+        ? "Internet relay is active. Nearby is off"
+        : "Internet delivery is active. Nearby is off";
+    }
+
     return platformOs === "ios"
       ? "Relay and internet assist are active"
       : "Nearby and internet assist are active";
@@ -125,9 +139,9 @@ function getNearbyServiceLine(
   }
 
   if (nearbyPermissionState !== "granted") {
-    return (
-      transportError || "Nearby delivery is waiting for Android permissions"
-    );
+    return relayServerUrl.trim()
+      ? "Internet relay is active. Grant location and nearby access for offline mesh"
+      : "Internet delivery is active. Grant location and nearby access for offline mesh";
   }
 
   return "Nearby is active. Internet relay connects when reachable";
@@ -145,7 +159,8 @@ export function ConcertMeshApp() {
   const {
     state,
     bootstrapIdentity,
-    syncContacts,
+    searchContacts,
+    startChatWithPhoneNumber,
     inviteContact,
     sendChatMessage,
     setSelectedChatFriend,
@@ -177,21 +192,73 @@ export function ConcertMeshApp() {
   const [draft, setDraft] = useState("");
   const [relayUrlDraft, setRelayUrlDraft] = useState(state.relayServerUrl);
   const [showNewChat, setShowNewChat] = useState(false);
-  const [isSyncingContacts, setIsSyncingContacts] = useState(false);
+  const [isLoadingContacts, setIsLoadingContacts] = useState(false);
+  const [resolvingPhoneNumber, setResolvingPhoneNumber] = useState<string>();
+  const [chatSearchQuery, setChatSearchQuery] = useState("");
+  const [newChatSearchQuery, setNewChatSearchQuery] = useState("");
   const slideAnim = useRef(
     new Animated.Value(Dimensions.get("window").width),
   ).current;
 
-  const handleSyncContacts = async () => {
-    try {
-      setIsSyncingContacts(true);
-      await syncContacts();
-    } catch (err) {
-      console.error("Failed to sync contacts:", err);
-    } finally {
-      setIsSyncingContacts(false);
-    }
-  };
+  const closeNewChat = useCallback(() => {
+    setShowNewChat(false);
+    setNewChatSearchQuery("");
+  }, []);
+
+  const searchContactsRef = useRef(searchContacts);
+  const lastContactQueryRef = useRef<string | undefined>(undefined);
+  const contactSearchRequestRef = useRef(0);
+
+  useEffect(() => {
+    searchContactsRef.current = searchContacts;
+  }, [searchContacts]);
+
+  const handleStartChatWithPhoneNumber = useCallback(
+    async (phone: string, displayName?: string) => {
+      const normalizedPhoneNumber = normalizePhoneNumber(phone);
+      logConcertNearbyDebug("[CONTACT-CHECK] press", {
+        rawPhone: phone,
+        displayName,
+        normalizedPhoneNumber,
+        isResolving: resolvingPhoneNumber,
+        isLikelyPhoneNumber: isLikelyPhoneNumber(normalizedPhoneNumber),
+      });
+      if (!isLikelyPhoneNumber(normalizedPhoneNumber) || resolvingPhoneNumber) {
+        logConcertNearbyDebug("[CONTACT-CHECK] ignored", {
+          normalizedPhoneNumber,
+          reason: resolvingPhoneNumber ? "already-resolving" : "invalid-phone",
+        });
+        return;
+      }
+
+      try {
+        setResolvingPhoneNumber(normalizedPhoneNumber);
+        logConcertNearbyDebug("[CONTACT-CHECK] resolving-start", {
+          normalizedPhoneNumber,
+          displayName,
+        });
+        const result = await startChatWithPhoneNumber(phone, displayName);
+        logConcertNearbyDebug("[CONTACT-CHECK] resolving-result", {
+          normalizedPhoneNumber,
+          result,
+        });
+        if (result !== "invalid") {
+          closeNewChat();
+        }
+      } catch (err) {
+        logConcertNearbyDebug("[CONTACT-CHECK] resolving-error", {
+          normalizedPhoneNumber,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        logConcertNearbyDebug("[CONTACT-CHECK] resolving-finish", {
+          normalizedPhoneNumber,
+        });
+        setResolvingPhoneNumber(undefined);
+      }
+    },
+    [closeNewChat, resolvingPhoneNumber, startChatWithPhoneNumber],
+  );
 
   useEffect(() => {
     Animated.timing(slideAnim, {
@@ -200,13 +267,48 @@ export function ConcertMeshApp() {
       useNativeDriver: true,
     }).start();
 
-    if (showNewChat && state.contactsPermissionState === "granted") {
-      handleSyncContacts().catch(() => undefined);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showNewChat, slideAnim, state.contactsPermissionState]);
+  }, [showNewChat, slideAnim]);
 
-  const [searchQuery, setSearchQuery] = useState("");
+  useEffect(() => {
+    if (!showNewChat) {
+      return;
+    }
+
+    const query = newChatSearchQuery.trim();
+    if (query.length < 2) {
+      if (lastContactQueryRef.current !== "") {
+        lastContactQueryRef.current = "";
+        const requestId = contactSearchRequestRef.current + 1;
+        contactSearchRequestRef.current = requestId;
+        setIsLoadingContacts(false);
+        searchContactsRef.current("").catch(() => undefined);
+      }
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (lastContactQueryRef.current === query) {
+        return;
+      }
+
+      lastContactQueryRef.current = query;
+      const requestId = contactSearchRequestRef.current + 1;
+      contactSearchRequestRef.current = requestId;
+      setIsLoadingContacts(true);
+      searchContactsRef.current(query)
+        .catch((err) => {
+          console.error("Failed to search contacts:", err);
+        })
+        .finally(() => {
+          if (contactSearchRequestRef.current === requestId) {
+            setIsLoadingContacts(false);
+          }
+        });
+    }, 180);
+
+    return () => clearTimeout(timer);
+  }, [newChatSearchQuery, showNewChat]);
+
   const [openedUnreadMarker, setOpenedUnreadMarker] = useState<{
     friendId: string;
     firstMessageId: string;
@@ -332,11 +434,12 @@ export function ConcertMeshApp() {
   );
 
   const newChatMatches = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
+    const query = newChatSearchQuery.trim().toLowerCase();
+    const canShowDeviceContacts = query.length >= 2;
 
     const friendMatches = state.friends.filter((friend) => {
       if (!query) {
-        return true;
+        return false;
       }
       return (
         friend.displayName.toLowerCase().includes(query) ||
@@ -352,8 +455,8 @@ export function ConcertMeshApp() {
       if (friendPhoneNumbers.has(contact.phoneNumber)) {
         return false;
       }
-      if (!query) {
-        return true;
+      if (!canShowDeviceContacts) {
+        return false;
       }
       return (
         contact.displayName.toLowerCase().includes(query) ||
@@ -367,7 +470,7 @@ export function ConcertMeshApp() {
         return false;
       }
       if (!query) {
-        return true;
+        return false;
       }
       return (
         peer.alias.toLowerCase().includes(query) ||
@@ -380,11 +483,32 @@ export function ConcertMeshApp() {
       friendMatches,
       contactMatches,
       peerMatches,
-      manualPhoneNumber: isLikelyPhoneNumber(normalizePhoneNumber(searchQuery))
-        ? normalizePhoneNumber(searchQuery)
+      manualPhoneNumber: isLikelyPhoneNumber(normalizePhoneNumber(newChatSearchQuery))
+        ? normalizePhoneNumber(newChatSearchQuery)
         : "",
     };
-  }, [searchQuery, state.contacts, state.friends, state.transportPeers]);
+  }, [newChatSearchQuery, state.contacts, state.friends, state.transportPeers]);
+
+  const newChatRows = useMemo(() => {
+    const rows: NewChatRow[] = [];
+
+    if (
+      newChatMatches.manualPhoneNumber &&
+      !newChatMatches.friendMatches.some(
+        (friend) => friend.phoneNumber === newChatMatches.manualPhoneNumber,
+      )
+    ) {
+      rows.push({ kind: "manual", phoneNumber: newChatMatches.manualPhoneNumber });
+    }
+
+    rows.push(
+      ...newChatMatches.friendMatches.map((friend) => ({ kind: "friend" as const, friend })),
+      ...newChatMatches.contactMatches.map((contact) => ({ kind: "contact" as const, contact })),
+      ...newChatMatches.peerMatches.map((peer) => ({ kind: "peer" as const, peer })),
+    );
+
+    return rows;
+  }, [newChatMatches]);
 
   const nearbyServiceLine = getNearbyServiceLine(
     Platform.OS,
@@ -432,6 +556,179 @@ export function ConcertMeshApp() {
 
     await setSelectedChatFriend(friendId);
   }
+
+  const newChatKeyExtractor = useCallback((item: NewChatRow) => {
+    switch (item.kind) {
+      case "manual":
+        return `manual:${item.phoneNumber}`;
+      case "friend":
+        return `friend:${item.friend.id}`;
+      case "contact":
+        return `contact:${item.contact.id}`;
+      case "peer":
+        return `peer:${item.peer.id}`;
+    }
+  }, []);
+
+  const renderNewChatRow = useCallback(
+    ({ item }: { item: NewChatRow }) => {
+      if (item.kind === "manual") {
+        const isResolving = resolvingPhoneNumber === item.phoneNumber;
+        return (
+          <Pressable
+            onPress={() => {
+              logConcertNearbyDebug("[CONTACT-CHECK] manual-row-pressed", {
+                phoneNumber: item.phoneNumber,
+              });
+              handleStartChatWithPhoneNumber(item.phoneNumber);
+            }}
+            disabled={isResolving}
+            style={({ pressed }) => [
+              styles.contactRow,
+              (pressed || isResolving) && styles.buttonPressed,
+            ]}
+          >
+            <View style={styles.avatar}>
+              <Text style={styles.avatarLabel}>#</Text>
+            </View>
+            <View style={styles.friendMeta}>
+              <Text style={styles.rowTitle}>{formatPhoneNumber(item.phoneNumber)}</Text>
+            </View>
+            {isResolving ? (
+              <ActivityIndicator size="small" color="#667781" />
+            ) : (
+              <Text style={[styles.badge, styles.mutedBadge]}>Check</Text>
+            )}
+          </Pressable>
+        );
+      }
+
+      if (item.kind === "friend") {
+        const friend = item.friend;
+        return (
+          <Pressable
+            onPress={async () => {
+              await openChat(friend.id);
+              closeNewChat();
+            }}
+            style={({ pressed }) => [
+              styles.contactRow,
+              pressed && styles.buttonPressed,
+            ]}
+          >
+            <View style={styles.avatar}>
+              <Text style={styles.avatarLabel}>
+                {friend.displayName.slice(0, 1).toUpperCase()}
+              </Text>
+            </View>
+            <View style={styles.friendMeta}>
+              <Text style={styles.rowTitle}>{friend.displayName}</Text>
+              <Text style={styles.rowMeta}>
+                {friend.phoneNumberDisplay} · {getChatStatusLabel(friend)}
+              </Text>
+            </View>
+            <Text
+              style={[
+                styles.badge,
+                friend.chatStatus === "accepted" ? styles.goodBadge : styles.mutedBadge,
+              ]}
+            >
+              {friend.chatStatus === "accepted" ? "Open" : "View"}
+            </Text>
+          </Pressable>
+        );
+      }
+
+      if (item.kind === "contact") {
+        const contact = item.contact;
+        const isResolving = resolvingPhoneNumber === contact.phoneNumber;
+        return (
+          <Pressable
+            onPress={() => {
+              logConcertNearbyDebug("[CONTACT-CHECK] contact-row-pressed", {
+                contactId: contact.id,
+                displayName: contact.displayName,
+                phoneNumber: contact.phoneNumber,
+                matchStatus: contact.matchStatus,
+                matchedFriendId: contact.matchedFriendId,
+              });
+              handleStartChatWithPhoneNumber(contact.phoneNumber, contact.displayName);
+            }}
+            disabled={isResolving}
+            style={({ pressed }) => [
+              styles.contactRow,
+              (pressed || isResolving) && styles.buttonPressed,
+            ]}
+          >
+            <View style={styles.avatar}>
+              <Text style={styles.avatarLabel}>
+                {contact.displayName.slice(0, 1).toUpperCase()}
+              </Text>
+            </View>
+            <View style={styles.friendMeta}>
+              <Text style={styles.rowTitle}>{contact.displayName}</Text>
+              <Text style={styles.rowMeta}>{contact.phoneNumberDisplay}</Text>
+            </View>
+            {isResolving ? (
+              <ActivityIndicator size="small" color="#667781" />
+            ) : (
+              <Text
+                style={[
+                  styles.badge,
+                  matchedPeerIds.has(contact.phoneNumber)
+                    ? styles.goodBadge
+                    : styles.mutedBadge,
+                ]}
+              >
+                Check
+              </Text>
+            )}
+          </Pressable>
+        );
+      }
+
+      const peer = item.peer;
+      const peerPhoneNumber = normalizePhoneNumber(peer.phoneNumber ?? peer.alias);
+      const isResolving = resolvingPhoneNumber === peerPhoneNumber;
+      return (
+        <Pressable
+          onPress={() => {
+            logConcertNearbyDebug("[CONTACT-CHECK] peer-row-pressed", {
+              peerId: peer.id,
+              alias: peer.alias,
+              phoneNumber: peer.phoneNumber,
+              normalizedPhoneNumber: peerPhoneNumber,
+            });
+            handleStartChatWithPhoneNumber(peer.phoneNumber ?? peer.alias, peer.alias);
+          }}
+          disabled={isResolving}
+          style={({ pressed }) => [
+            styles.contactRow,
+            (pressed || isResolving) && styles.buttonPressed,
+          ]}
+        >
+          <View style={styles.avatar}>
+            <Text style={styles.avatarLabel}>+</Text>
+          </View>
+          <View style={styles.friendMeta}>
+            <Text style={styles.rowTitle}>{peer.phoneNumberDisplay || peer.alias}</Text>
+          </View>
+          {isResolving ? (
+            <ActivityIndicator size="small" color="#667781" />
+          ) : (
+            <Text style={[styles.badge, styles.goodBadge]}>Check</Text>
+          )}
+        </Pressable>
+      );
+    },
+    [
+      closeNewChat,
+      handleStartChatWithPhoneNumber,
+      matchedPeerIds,
+      openChat,
+      resolvingPhoneNumber,
+    ],
+  );
 
   if (!state.user) {
     const normalizedPhone = normalizePhoneNumberParts(countryCode, phoneNumber);
@@ -732,8 +1029,8 @@ export function ConcertMeshApp() {
                       <View style={styles.chatToolbar}>
                         <View style={styles.searchShell}>
                           <TextInput
-                            value={searchQuery}
-                            onChangeText={setSearchQuery}
+                            value={chatSearchQuery}
+                            onChangeText={setChatSearchQuery}
                             style={styles.searchInput}
                             placeholder="Search chats or numbers"
                             placeholderTextColor="#7A8797"
@@ -828,7 +1125,9 @@ export function ConcertMeshApp() {
                       <Text style={styles.rowMeta}>
                         {Platform.OS === "ios"
                           ? "Direct iPhone mesh is pending. Use relay mode for now."
-                          : "Grant access to discover nearby Android phones directly."}
+                          : state.nearbyPermissionState === "granted"
+                            ? "Nearby mesh and internet delivery are active."
+                            : "Grant location and nearby access for offline mesh. Internet delivery still works."}
                       </Text>
                     </View>
                     {Platform.OS === "android" &&
@@ -1004,172 +1303,50 @@ export function ConcertMeshApp() {
             </View>
           </View>
 
-          <View style={styles.newChatSearchRow}>
-            <View style={styles.searchShell}>
-              <TextInput
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                style={styles.searchInput}
-                placeholder="Search contacts or numbers"
-                placeholderTextColor="#7A8797"
-              />
-            </View>
-          </View>
-
-          <ScrollView contentContainerStyle={styles.scrollContent}>
-            <View style={styles.newChatHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Text style={styles.sectionEyebrow}>Contacts</Text>
-                {isSyncingContacts && <ActivityIndicator size="small" color="#667781" />}
+          <FlatList
+            data={newChatRows}
+            keyExtractor={newChatKeyExtractor}
+            renderItem={renderNewChatRow}
+            style={styles.newChatResults}
+            contentContainerStyle={styles.newChatResultsContent}
+            keyboardShouldPersistTaps="handled"
+            initialNumToRender={12}
+            maxToRenderPerBatch={12}
+            windowSize={7}
+            removeClippedSubviews={Platform.OS === "android"}
+            ListHeaderComponent={
+              <View style={styles.newChatListHeader}>
+                <View style={styles.newChatSearchRow}>
+                  <View style={styles.searchShell}>
+                    <TextInput
+                      value={newChatSearchQuery}
+                      onChangeText={setNewChatSearchQuery}
+                      style={styles.searchInput}
+                      placeholder="Search contacts or numbers"
+                      placeholderTextColor="#7A8797"
+                    />
+                  </View>
+                </View>
+                <View style={styles.newChatHeader}>
+                  <View style={styles.newChatHeaderTitle}>
+                    <Text style={styles.sectionEyebrow}>Contacts</Text>
+                    {isLoadingContacts && (
+                      <ActivityIndicator size="small" color="#667781" />
+                    )}
+                  </View>
+                </View>
               </View>
-              <Pressable
-                onPress={handleSyncContacts}
-                disabled={isSyncingContacts}
-                style={({ pressed }) => [
-                  styles.secondaryButton,
-                  styles.compactButton,
-                  (pressed || isSyncingContacts) && styles.buttonPressed,
-                ]}
-              >
-                <Text style={styles.secondaryLabel}>
-                  {state.contactsPermissionState === "granted"
-                    ? "Refresh Contacts"
-                    : state.contactsPermissionState === "denied"
-                      ? "Retry Permission"
-                      : "Sync Contacts"}
-                </Text>
-              </Pressable>
-            </View>
-
-            {newChatMatches.manualPhoneNumber &&
-            !newChatMatches.friendMatches.some(
-              (friend) =>
-                friend.phoneNumber === newChatMatches.manualPhoneNumber,
-            ) ? (
-              <Pressable
-                onPress={() => {
-                  inviteContact(newChatMatches.manualPhoneNumber);
-                  setShowNewChat(false);
-                  setSearchQuery("");
-                }}
-                style={({ pressed }) => [
-                  styles.contactRow,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <View style={styles.avatar}>
-                  <Text style={styles.avatarLabel}>#</Text>
-                </View>
-                <View style={styles.friendMeta}>
-                  <Text style={styles.rowTitle}>
-                    {formatPhoneNumber(newChatMatches.manualPhoneNumber)}
-                  </Text>
-                </View>
-                <Text style={[styles.badge, styles.mutedBadge]}>Invite</Text>
-              </Pressable>
-            ) : null}
-
-            {newChatMatches.friendMatches.map((friend) => (
-              <Pressable
-                key={friend.id}
-                onPress={async () => {
-                  await openChat(friend.id);
-                  setShowNewChat(false);
-                  setSearchQuery("");
-                }}
-                style={({ pressed }) => [
-                  styles.contactRow,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <View style={styles.avatar}>
-                  <Text style={styles.avatarLabel}>
-                    {friend.displayName.slice(0, 1).toUpperCase()}
-                  </Text>
-                </View>
-                <View style={styles.friendMeta}>
-                  <Text style={styles.rowTitle}>{friend.displayName}</Text>
-                  <Text style={styles.rowMeta}>
-                    {friend.phoneNumberDisplay} · {getChatStatusLabel(friend)}
-                  </Text>
-                </View>
-                <Text
-                  style={[
-                    styles.badge,
-                    friend.chatStatus === "accepted"
-                      ? styles.goodBadge
-                      : styles.mutedBadge,
-                  ]}
-                >
-                  {friend.chatStatus === "accepted" ? "Open" : "View"}
-                </Text>
-              </Pressable>
-            ))}
-
-            {newChatMatches.contactMatches.map((contact: DeviceContact) => (
-              <Pressable
-                key={contact.id}
-                onPress={() => {
-                  inviteContact(contact.phoneNumber, contact.displayName);
-                  setShowNewChat(false);
-                  setSearchQuery("");
-                }}
-                style={({ pressed }) => [
-                  styles.contactRow,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <View style={styles.avatar}>
-                  <Text style={styles.avatarLabel}>
-                    {contact.displayName.slice(0, 1).toUpperCase()}
-                  </Text>
-                </View>
-                <View style={styles.friendMeta}>
-                  <Text style={styles.rowTitle}>{contact.displayName}</Text>
-                  <Text style={styles.rowMeta}>
-                    {contact.phoneNumberDisplay}
-                  </Text>
-                </View>
-                <Text
-                  style={[
-                    styles.badge,
-                    matchedPeerIds.has(contact.phoneNumber)
-                      ? styles.goodBadge
-                      : styles.mutedBadge,
-                  ]}
-                >
-                  {matchedPeerIds.has(contact.phoneNumber)
-                    ? "Request"
-                    : "Invite"}
-                </Text>
-              </Pressable>
-            ))}
-
-            {newChatMatches.peerMatches.map((peer) => (
-              <Pressable
-                key={peer.id}
-                onPress={() => {
-                  inviteContact(peer.phoneNumber ?? peer.alias, peer.alias);
-                  setShowNewChat(false);
-                  setSearchQuery("");
-                }}
-                style={({ pressed }) => [
-                  styles.contactRow,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <View style={styles.avatar}>
-                  <Text style={styles.avatarLabel}>+</Text>
-                </View>
-                <View style={styles.friendMeta}>
-                  <Text style={styles.rowTitle}>
-                    {peer.phoneNumberDisplay || peer.alias}
-                  </Text>
-                </View>
-                <Text style={[styles.badge, styles.goodBadge]}>Request</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
+            }
+            ListEmptyComponent={
+              <Text style={styles.emptyStateLabel}>
+                {newChatSearchQuery.trim().length < 2
+                  ? "Search by name or enter a phone number"
+                  : isLoadingContacts
+                    ? "Searching contacts..."
+                    : "No matching contacts"}
+              </Text>
+            }
+          />
         </SafeAreaView>
       </Animated.View>
     </SafeAreaView>
@@ -1367,6 +1544,11 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     alignItems: "center",
     gap: 12,
+  },
+  newChatHeaderTitle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
   sectionEyebrow: {
     color: "#7FA1B6",
@@ -1630,7 +1812,19 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
   },
   newChatSearchRow: {
-    paddingHorizontal: 14,
     paddingBottom: 10,
+  },
+  newChatListHeader: {
+    backgroundColor: "#0B141A",
+    gap: 2,
+  },
+  newChatResults: {
+    flex: 1,
+  },
+  newChatResultsContent: {
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 108,
+    gap: 12,
   },
 });

@@ -2,6 +2,7 @@ import { initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import { setGlobalOptions } from "firebase-functions/v2/options";
+import { queryContactChunks, type SyncedContactUser } from "./contactSync.js";
 
 initializeApp();
 
@@ -38,10 +39,16 @@ function normalizePhoneNumber(raw: string) {
 // }
 
 export const lookupUserByPhone = onCall(async (request) => {
-  requireAuth(request as CallableContext);
+  const uid = requireAuth(request as CallableContext);
   const phoneNumber = normalizePhoneNumber(request.data?.phoneNumber);
+  console.log("[CONTACT-CHECK] lookupUserByPhone start", {
+    uid,
+    requestedPhoneNumber: request.data?.phoneNumber,
+    normalizedPhoneNumber: phoneNumber,
+  });
 
   if (!phoneNumber) {
+    console.log("[CONTACT-CHECK] lookupUserByPhone invalid", { uid });
     throw new HttpsError("invalid-argument", "A phone number is required.");
   }
 
@@ -52,10 +59,20 @@ export const lookupUserByPhone = onCall(async (request) => {
     .get();
 
   if (snapshot.empty) {
+    console.log("[CONTACT-CHECK] lookupUserByPhone not-found", {
+      uid,
+      normalizedPhoneNumber: phoneNumber,
+    });
     return { found: false };
   }
 
   const user = snapshot.docs[0].data();
+  console.log("[CONTACT-CHECK] lookupUserByPhone found", {
+    uid,
+    normalizedPhoneNumber: phoneNumber,
+    matchedUid: snapshot.docs[0].id,
+    hasEncryptionPublicKey: Boolean(user.encryptionPublicKey),
+  });
   return {
     found: true,
     user: {
@@ -97,7 +114,7 @@ export const upsertUserProfile = onCall(async (request) => {
   return { ok: true };
 });
 
-export const syncContacts = onCall(async (request) => {
+export const syncContacts = onCall({ timeoutSeconds: 120 }, async (request) => {
   requireAuth(request as CallableContext);
   const phoneNumbers: string[] = request.data?.phoneNumbers || [];
 
@@ -105,22 +122,22 @@ export const syncContacts = onCall(async (request) => {
     throw new HttpsError("invalid-argument", "phoneNumbers must be an array.");
   }
 
-  const normalized = Array.from(new Set(phoneNumbers.map(normalizePhoneNumber).filter(Boolean)));
+  const normalized = Array.from(
+    new Set(phoneNumbers.map(normalizePhoneNumber).filter(Boolean)),
+  );
   if (normalized.length === 0) {
     return { users: [] };
   }
 
-  const chunks: string[][] = [];
-  for (let i = 0; i < normalized.length; i += 30) {
-    chunks.push(normalized.slice(i, i + 30));
-  }
-
-  const users: any[] = [];
-  for (const chunk of chunks) {
-    const snapshot = await db.collection("users").where("phoneNumber", "in", chunk).get();
+  const users = await queryContactChunks(normalized, async (chunk) => {
+    const snapshot = await db
+      .collection("users")
+      .where("phoneNumber", "in", chunk)
+      .get();
+    const chunkUsers: SyncedContactUser[] = [];
     for (const doc of snapshot.docs) {
       const user = doc.data();
-      users.push({
+      chunkUsers.push({
         uid: doc.id,
         displayName: user.displayName,
         phoneNumber: user.phoneNumber,
@@ -129,7 +146,8 @@ export const syncContacts = onCall(async (request) => {
         encryptionPublicKey: user.encryptionPublicKey ?? "",
       });
     }
-  }
+    return chunkUsers;
+  });
 
   return { users };
 });

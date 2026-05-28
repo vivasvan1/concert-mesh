@@ -7,14 +7,11 @@ import React, {
   useReducer,
   useRef,
 } from "react";
-import { Alert, Linking, PermissionsAndroid, Platform, Share } from "react-native";
+import { Alert, Linking, PermissionsAndroid, Platform } from "react-native";
 
 import { loadDeviceContacts, requestContactsPermission } from "../services/contacts/ContactsService";
 import {
-  loadFirebaseUsersByIds,
   lookupFirebaseUserByPhone,
-  sendMessageToFirebase,
-  syncContactsToBackend,
   upsertFirebaseUserProfile,
   type FirebaseUserProfile,
 } from "../services/firebase/FirebaseBootstrapService";
@@ -25,10 +22,11 @@ import {
   verifyEnvelopeSignature,
 } from "../services/crypto/CryptoService";
 import { AndroidNearbyTransport } from "../services/mesh/AndroidNearbyTransport";
+import { logConcertNearbyDebug } from "../services/mesh/ConcertNearbyMeshModule";
 import { DemoCompositeMeshTransport } from "../services/mesh/DemoCompositeMeshTransport";
 import { HybridMeshTransport } from "../services/mesh/HybridMeshTransport";
+import { InternetOnlyTransport } from "../services/mesh/InternetOnlyTransport";
 import {
-  createControlRelayEnvelope,
   createDirectRelayEnvelope,
   forwardRelayEnvelope,
 } from "../services/mesh/relay";
@@ -265,6 +263,46 @@ function applyFriendUpsert(state: AppState, nextFriend: FriendProfile) {
   };
 }
 
+function firebaseUserToFriend(user: FirebaseUserProfile): FriendProfile {
+  return {
+    id: user.uid,
+    phoneNumber: user.phoneNumber,
+    phoneNumberDisplay: user.phoneNumberDisplay,
+    displayName: user.displayName,
+    publicKey: user.publicKey ?? "",
+    encryptionPublicKey: user.encryptionPublicKey ?? "",
+    chatStatus: "accepted",
+    lastSeenAt: new Date().toISOString(),
+  };
+}
+
+async function openWhatsAppInvite(phoneNumber: string) {
+  const normalizedPhoneNumber = normalizePhoneNumber(phoneNumber);
+  if (!isLikelyPhoneNumber(normalizedPhoneNumber)) {
+    logConcertNearbyDebug("[CONTACT-CHECK] whatsapp-skip-invalid", {
+      phoneNumber,
+      normalizedPhoneNumber,
+    });
+    return;
+  }
+
+  const message =
+    "Hey! Let's connect on Concert Mesh. Download the app to chat with me when we're at the same event!";
+  const encodedMessage = encodeURIComponent(message);
+  const waNumber = normalizedPhoneNumber.replace("+", "");
+  const waUrl = `whatsapp://send?phone=${waNumber}&text=${encodedMessage}`;
+  logConcertNearbyDebug("[CONTACT-CHECK] whatsapp-open", {
+    normalizedPhoneNumber,
+    waNumber,
+  });
+  await Linking.openURL(waUrl).catch(() => {
+    logConcertNearbyDebug("[CONTACT-CHECK] whatsapp-open-error", {
+      normalizedPhoneNumber,
+    });
+    Alert.alert("Error", "Could not open WhatsApp. Is it installed?");
+  });
+}
+
 function migrateUser(rawUser: any): UserIdentity | undefined {
   if (!rawUser) {
     return undefined;
@@ -322,8 +360,7 @@ function mergeHydratedState(base: AppState, persisted: any): AppState {
     contacts: matchContacts(contacts, friends),
     contactsPermissionState:
       persisted?.contactsPermissionState ?? base.contactsPermissionState,
-    nearbyPermissionState:
-      persisted?.nearbyPermissionState ?? base.nearbyPermissionState,
+    nearbyPermissionState: base.nearbyPermissionState,
     transportMode: "hybrid",
     seenEnvelopeIds: persisted?.seenEnvelopeIds ?? [],
     selectedChatFriendId:
@@ -345,12 +382,21 @@ async function requestNearbyPermissions() {
       ? Platform.Version
       : Number.parseInt(String(Platform.Version), 10);
 
-  const permissions: AndroidPermissionValue[] = [
+  const requestedPermissions: AndroidPermissionValue[] = [
+    PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION,
     PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+  ];
+  const requiredPermissions: AndroidPermissionValue[] = [
+    PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION,
   ];
 
   if (apiLevel >= 31) {
-    permissions.push(
+    requestedPermissions.push(
+      PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+      PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+      PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,
+    );
+    requiredPermissions.push(
       PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
       PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
       PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,
@@ -358,15 +404,34 @@ async function requestNearbyPermissions() {
   }
 
   if (apiLevel >= 33) {
-    permissions.push(PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES);
+    requestedPermissions.push(PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES);
+    requiredPermissions.push(PermissionsAndroid.PERMISSIONS.NEARBY_WIFI_DEVICES);
   }
 
+  logConcertNearbyDebug("[NEARBY-PERMISSION] request-start", {
+    apiLevel,
+    requestedPermissions,
+    requiredPermissions,
+  });
   const results = (await PermissionsAndroid.requestMultiple(
-    permissions,
+    requestedPermissions,
   )) as Record<AndroidPermissionValue, string>;
-  const missing = permissions.filter(
+  const missing = requiredPermissions.filter(
     (permission) => results[permission] !== PermissionsAndroid.RESULTS.GRANTED,
   );
+  const postRequestChecks = Object.fromEntries(
+    await Promise.all(
+      requiredPermissions.map(async (permission) => [
+        permission,
+        await PermissionsAndroid.check(permission),
+      ]),
+    ),
+  );
+  logConcertNearbyDebug("[NEARBY-PERMISSION] request-result", {
+    results,
+    missing,
+    postRequestChecks,
+  });
 
   return {
     granted: missing.length === 0,
@@ -742,8 +807,12 @@ function reducer(state: AppState, action: AppAction): AppState {
 interface AppContextValue {
   state: AppState;
   bootstrapIdentity: (phoneNumber: string, displayName?: string) => void;
-  syncContacts: () => Promise<void>;
-  inviteContact: (phoneNumber: string, displayName?: string) => void;
+  searchContacts: (query: string) => Promise<void>;
+  startChatWithPhoneNumber: (
+    phoneNumber: string,
+    displayName?: string,
+  ) => Promise<"opened" | "invited" | "invalid">;
+  inviteContact: (phoneNumber: string, displayName?: string) => Promise<void>;
   sendChatMessage: (friendId: string, text: string) => Promise<void>;
   setSelectedChatFriend: (friendId?: string) => Promise<void>;
   setRelayServerUrl: (url: string) => void;
@@ -760,7 +829,9 @@ function createTransport(
   const isAndroid = Platform.OS === "android";
 
   if (mode === "hybrid") {
-    const transports: Array<{ key: string; transport: MeshTransport }> = [];
+    const transports: Array<{ key: string; transport: MeshTransport }> = [
+      { key: "firebase", transport: new InternetOnlyTransport() },
+    ];
     if (isAndroid && nearbyPermissionState === "granted") {
       transports.push({ key: "nearby", transport: new AndroidNearbyTransport() });
     }
@@ -768,19 +839,27 @@ function createTransport(
       transports.push({ key: "relay", transport: new WebSocketRelayTransport() });
     }
 
-    if (transports.length === 0) {
-      return new WebSocketRelayTransport();
-    }
-
     return new HybridMeshTransport(transports);
   }
 
   if (mode === "nearby-android") {
-    return isAndroid ? new AndroidNearbyTransport() : new WebSocketRelayTransport();
+    const transports: Array<{ key: string; transport: MeshTransport }> = [
+      { key: "firebase", transport: new InternetOnlyTransport() },
+    ];
+    if (isAndroid && nearbyPermissionState === "granted") {
+      transports.push({ key: "nearby", transport: new AndroidNearbyTransport() });
+    }
+    return new HybridMeshTransport(transports);
   }
 
   if (mode === "relay-server") {
-    return new WebSocketRelayTransport();
+    const transports: Array<{ key: string; transport: MeshTransport }> = [
+      { key: "firebase", transport: new InternetOnlyTransport() },
+    ];
+    if (relayServerUrl.trim()) {
+      transports.push({ key: "relay", transport: new WebSocketRelayTransport() });
+    }
+    return new HybridMeshTransport(transports);
   }
 
   return new DemoCompositeMeshTransport();
@@ -792,6 +871,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const stateRef = useRef(state);
   const syncSentAtRef = useRef<Record<string, number>>({});
   const queueAttemptedAtRef = useRef<Record<string, number>>({});
+  const nearbyPermissionCheckedForUserRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     AsyncStorage.getItem(STORAGE_KEY)
@@ -823,7 +903,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    upsertFirebaseUserProfile(state.user).catch((err) => console.error("Failed to upsert profile:", err));
+    logConcertNearbyDebug("[CONTACT-CHECK] profile-upsert-effect", {
+      userId: state.user.id,
+      phoneNumber: state.user.phoneNumber,
+    });
+    upsertFirebaseUserProfile(state.user).catch((err) => {
+      logConcertNearbyDebug("[CONTACT-CHECK] profile-upsert-effect-error", {
+        userId: state.user?.id,
+        phoneNumber: state.user?.phoneNumber,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   }, [state.user]);
 
   useEffect(() => {
@@ -831,9 +921,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    if (state.nearbyPermissionState !== "unknown") {
+    if (nearbyPermissionCheckedForUserRef.current === state.user.id) {
       return;
     }
+    nearbyPermissionCheckedForUserRef.current = state.user.id;
 
     requestNearbyPermissions()
       .then((result) => {
@@ -842,43 +933,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           payload: result.state,
         });
 
-        if (!result.granted && !stateRef.current.relayServerUrl.trim()) {
+        if (!result.granted) {
           dispatch({
             type: "set-transport-connection",
             payload: {
-              state: "permission-required",
-              error: "Nearby permissions are required to discover phones directly.",
+              state: "connected",
+              error: "Nearby is off. Messages use internet delivery.",
             },
           });
         }
       })
-      .catch(() => undefined);
-  }, [state.nearbyPermissionState, state.user]);
+      .catch(() => {
+        nearbyPermissionCheckedForUserRef.current = undefined;
+      });
+  }, [state.user]);
 
   useEffect(() => {
     if (!state.user || !state.event) {
-      return;
-    }
-
-    if (
-      state.transportMode === "hybrid" &&
-      !state.relayServerUrl.trim() &&
-      (Platform.OS !== "android" || state.nearbyPermissionState !== "granted")
-    ) {
-      dispatch({
-        type: "set-peers",
-        payload: [],
-      });
-      dispatch({
-        type: "set-transport-connection",
-        payload: {
-          state: Platform.OS === "android" ? "permission-required" : "disconnected",
-          error:
-            Platform.OS === "android"
-              ? "Nearby permissions are required to discover phones directly."
-              : "Set a relay server URL to connect iPhones in this build.",
-        },
-      });
       return;
     }
 
@@ -1211,7 +1282,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           payload: "hybrid",
         });
       },
-      async syncContacts() {
+      async searchContacts(query) {
+        if (query.trim().length < 2) {
+          dispatch({
+            type: "set-contacts",
+            payload: [],
+          });
+          return;
+        }
+
         const permission = await requestContactsPermission();
         dispatch({
           type: "set-contacts-permission",
@@ -1226,71 +1305,92 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        const contacts = await loadDeviceContacts(stateRef.current.friends);
+        const contacts = await loadDeviceContacts(stateRef.current.friends, query);
         dispatch({
           type: "set-contacts",
           payload: contacts,
         });
-
-        const phoneNumbersToSync = new Set<string>();
-        contacts.forEach(c => {
-          if (c.phoneNumber) phoneNumbersToSync.add(c.phoneNumber);
-        });
-        stateRef.current.friends.forEach(f => {
-          if (f.chatStatus !== "accepted" && f.phoneNumber) {
-            phoneNumbersToSync.add(f.phoneNumber);
-          }
-        });
-
-        const phoneNumbers = Array.from(phoneNumbersToSync);
-        if (phoneNumbers.length > 0) {
-          const registeredUsers = await syncContactsToBackend(phoneNumbers);
-          const friends = registeredUsers.map(user => ({
-            id: user.uid,
-            phoneNumber: user.phoneNumber,
-            phoneNumberDisplay: user.phoneNumberDisplay,
-            displayName: user.displayName,
-            publicKey: user.publicKey ?? "",
-            encryptionPublicKey: user.encryptionPublicKey ?? "",
-            chatStatus: "accepted" as const,
-            lastSeenAt: new Date().toISOString(),
-          }));
-
-          if (friends.length > 0) {
-            dispatch({
-              type: "sync-firebase-friends",
-              payload: friends,
-            });
-          }
-        }
       },
-      async inviteContact(phoneNumber, displayName) {
+      async startChatWithPhoneNumber(phoneNumber, displayName) {
         const normalizedPhoneNumber = normalizePhoneNumber(phoneNumber);
-        if (!state.user || !state.event || !isLikelyPhoneNumber(normalizedPhoneNumber)) {
-          return;
-        }
-
-        dispatch({
-          type: "create-invite-placeholder",
-          payload: {
-            phoneNumber: normalizedPhoneNumber,
-            displayName: displayName?.trim() || formatPhoneNumber(normalizedPhoneNumber),
-          },
+        logConcertNearbyDebug("[CONTACT-CHECK] start-chat", {
+          phoneNumber,
+          displayName,
+          normalizedPhoneNumber,
+          friendCount: stateRef.current.friends.length,
         });
-
-        try {
-          const message = `Hey! Let's connect on Concert Mesh. Download the app to chat with me when we're at the same event!`;
-          const encodedMessage = encodeURIComponent(message);
-          
-          // WhatsApp expects the phone number without the '+' sign
-          const waNumber = normalizedPhoneNumber.replace("+", "");
-          const waUrl = `whatsapp://send?phone=${waNumber}&text=${encodedMessage}`;
-          Linking.openURL(waUrl).catch(() => {
-            Alert.alert("Error", "Could not open WhatsApp. Is it installed?");
+        if (!isLikelyPhoneNumber(normalizedPhoneNumber)) {
+          logConcertNearbyDebug("[CONTACT-CHECK] start-chat-invalid", {
+            normalizedPhoneNumber,
           });
-        } catch (e) {
-          // Ignore sharing errors
+          return "invalid";
         }
+
+        const existingFriend = stateRef.current.friends.find(
+          (friend) => friend.phoneNumber === normalizedPhoneNumber,
+        );
+        if (existingFriend) {
+          logConcertNearbyDebug("[CONTACT-CHECK] existing-friend-found", {
+            normalizedPhoneNumber,
+            friendId: existingFriend.id,
+            displayName: existingFriend.displayName,
+          });
+          dispatch({
+            type: "set-selected-chat-friend",
+            payload: existingFriend.id,
+          });
+          return "opened";
+        }
+
+        logConcertNearbyDebug("[CONTACT-CHECK] firebase-lookup-start", {
+          normalizedPhoneNumber,
+        });
+        const registeredUser = await lookupFirebaseUserByPhone(normalizedPhoneNumber).catch((err) => {
+          logConcertNearbyDebug("[CONTACT-CHECK] firebase-lookup-error-fallback-invite", {
+            normalizedPhoneNumber,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return undefined;
+        });
+        logConcertNearbyDebug("[CONTACT-CHECK] firebase-lookup-result", {
+          normalizedPhoneNumber,
+          found: Boolean(registeredUser),
+          uid: registeredUser?.uid,
+          displayName: registeredUser?.displayName,
+          hasEncryptionPublicKey: Boolean(registeredUser?.encryptionPublicKey),
+        });
+        if (registeredUser) {
+          const friend = firebaseUserToFriend({
+            ...registeredUser,
+            displayName:
+              displayName?.trim() ||
+              registeredUser.displayName ||
+              registeredUser.phoneNumberDisplay,
+          });
+          logConcertNearbyDebug("[CONTACT-CHECK] firebase-friend-open", {
+            normalizedPhoneNumber,
+            friendId: friend.id,
+            displayName: friend.displayName,
+          });
+          dispatch({
+            type: "sync-firebase-friends",
+            payload: [friend],
+          });
+          dispatch({
+            type: "set-selected-chat-friend",
+            payload: friend.id,
+          });
+          return "opened";
+        }
+
+        logConcertNearbyDebug("[CONTACT-CHECK] firebase-user-not-found-invite", {
+          normalizedPhoneNumber,
+        });
+        await openWhatsAppInvite(normalizedPhoneNumber);
+        return "invited";
+      },
+      async inviteContact(phoneNumber) {
+        await openWhatsAppInvite(phoneNumber);
       },
       async sendChatMessage(friendId, text) {
         const friend = state.friends.find((item) => item.id === friendId);
@@ -1333,23 +1433,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
 
         try {
-          const sentFirebase = sendMessageToFirebase(envelope, friend.id)
-            .then(() => true)
-            .catch(() => false);
-
-          let sentTransport = false;
-          try {
-            await transportRef.current.send(envelope);
-            sentTransport = true;
-          } catch {
-            // Mesh transport failed
-          }
-
-          const firebaseSuccess = await sentFirebase;
-          if (!sentTransport && !firebaseSuccess) {
-            return;
-          }
-
+          await transportRef.current.send(envelope);
           dispatch({
             type: "ack-outbound-send",
             payload: { envelopeId: envelope.id },
@@ -1430,11 +1514,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           dispatch({
             type: "set-transport-connection",
             payload: {
-              state: Platform.OS === "android" ? "permission-required" : "disconnected",
+              state: "connected",
               error:
                 Platform.OS === "android"
-                  ? "Nearby permissions are required before phones can be discovered directly."
-                  : "Direct nearby mesh is not available on iPhone yet. Use the relay server.",
+                  ? "Nearby is off. Messages use internet delivery."
+                  : "Direct nearby mesh is not available on iPhone yet. Messages use internet delivery.",
             },
           });
         }

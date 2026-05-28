@@ -15,14 +15,24 @@ export async function requestContactsPermission(): Promise<ContactsPermissionSta
 
 export async function loadDeviceContacts(
   friends: FriendProfile[],
+  query = "",
+  pageSize = 40,
 ): Promise<DeviceContact[]> {
   const permission = await requestContactsPermission();
   if (permission !== "granted") {
     return [];
   }
 
+  const trimmedQuery = query.trim();
+  if (trimmedQuery.length < 2) {
+    return [];
+  }
+
   const response = await ExpoContacts.getContactsAsync({
     fields: [ExpoContacts.Fields.PhoneNumbers],
+    name: trimmedQuery,
+    pageSize,
+    pageOffset: 0,
     sort: ExpoContacts.SortTypes.FirstName,
   });
 

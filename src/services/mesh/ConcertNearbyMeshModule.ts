@@ -27,6 +27,7 @@ type EnvelopeEvent = {
 
 export type ConcertNearbyMeshNativeModule = {
   isAvailable(): boolean;
+  debugLog(message: string): Promise<void>;
   startSession(eventId: string, userId: string, alias: string): Promise<void>;
   stopSession(): Promise<void>;
   sendEnvelope(envelopeJson: string): Promise<void>;
@@ -61,4 +62,18 @@ export function getConcertNearbyMeshModule() {
 
 export function isConcertNearbyMeshAvailable() {
   return Boolean(nativeModule?.isAvailable());
+}
+
+export function logConcertNearbyDebug(message: string, details?: Record<string, unknown>) {
+  const formattedDetails = details ? ` ${JSON.stringify(details)}` : "";
+  const formattedMessage = `${message}${formattedDetails}`;
+
+  if (Platform.OS === "android" && nativeModule?.isAvailable()) {
+    nativeModule.debugLog(formattedMessage).catch(() => {
+      console.log(`[ConcertNearbyMesh] ${formattedMessage}`);
+    });
+    return;
+  }
+
+  console.log(`[ConcertNearbyMesh] ${formattedMessage}`);
 }
