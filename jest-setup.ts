@@ -77,6 +77,7 @@ jest.mock('react-native-mmkv', () => ({
     getNumber: jest.fn(),
     getBoolean: jest.fn(),
     delete: jest.fn(),
+    remove: jest.fn(),
     clearAll: jest.fn(),
     getAllKeys: jest.fn(() => []),
   })),
@@ -90,10 +91,23 @@ jest.mock('react-native-mmkv', () => ({
     getNumber: jest.fn(),
     getBoolean: jest.fn(),
     delete: jest.fn(),
+    remove: jest.fn(),
     clearAll: jest.fn(),
     getAllKeys: jest.fn(() => []),
   })),
 }));
+
+jest.mock('@react-native-firebase/auth', () => {
+  const authInstance = {};
+
+  return {
+    __esModule: true,
+    getAuth: jest.fn(() => authInstance),
+    onAuthStateChanged: jest.fn(() => jest.fn()),
+    signInWithPhoneNumber: jest.fn(),
+    signOut: jest.fn(() => Promise.resolve()),
+  };
+});
 
 // Global window object setup for React Native testing
 // @ts-expect-error

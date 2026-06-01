@@ -58,6 +58,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#2E3C4B',
     },
+    googleServicesFile: './google-services.json',
+    // package: 'com.vivasvan.concertmesh',
     package: Env.EXPO_PUBLIC_PACKAGE,
   },
   web: {
@@ -111,6 +113,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
         },
       },
     ],
+    '@react-native-firebase/app',
+    '@react-native-firebase/auth',
     'expo-localization',
     'expo-router',
     ['app-icon-badge', appIconBadgeConfig],

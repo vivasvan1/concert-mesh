@@ -12,6 +12,36 @@
 
 > Welcome to the Obytes Mobile Tribe's Expo / React Native Starter Kit!
 
+## Local Android APK
+
+The release APK is generated with:
+
+```sh
+NODE_ENV=development corepack pnpm expo prebuild --platform android
+cd android && NODE_ENV=development ./gradlew assembleRelease
+```
+
+To rebuild, install, launch, and tail logs on one Android device:
+
+```sh
+DEVICE1="192.168.31.102:39623" APK_PATH="/Users/vivasvan.patel/Work/react-native-template-obytes/android/app/build/outputs/apk/release/app-release.apk" && NODE_ENV=development corepack pnpm expo prebuild --platform android && (cd android && NODE_ENV=development ./gradlew assembleRelease) && adb connect "$DEVICE1" && (adb -s "$DEVICE1" uninstall com.vivasvan.concertmesh || true) && adb -s "$DEVICE1" install -r "$APK_PATH" && adb -s "$DEVICE1" logcat -c && adb -s "$DEVICE1" shell am force-stop com.vivasvan.concertmesh && adb -s "$DEVICE1" shell am start -n com.vivasvan.concertmesh/.MainActivity && tmux new-window -n obytes-logs "adb -s '$DEVICE1' logcat -v time ReactNativeJS:V RNFirebaseAuth:V AndroidRuntime:E '*:S'"
+```
+
+#### Emulator
+
+```sh
+emulator -avd Medium_Phone_API_36.0
+```
+
+List of devices
+```sh
+adb devices
+```
+
+```sh
+DEVICE1="emulator-5554" APK_PATH="/Users/vivasvan.patel/Work/react-native-template-obytes/android/app/build/outputs/apk/release/app-release.apk" && NODE_ENV=development corepack pnpm expo prebuild --platform android && (cd android && NODE_ENV=development ./gradlew assembleRelease) && (adb -s "$DEVICE1" uninstall com.vivasvan.concertmesh || true) && adb -s "$DEVICE1" install -r "$APK_PATH" && adb -s "$DEVICE1" logcat -c && adb -s "$DEVICE1" shell am force-stop com.vivasvan.concertmesh && adb -s "$DEVICE1" shell am start -n com.vivasvan.concertmesh/.MainActivity && tmux new-window -n obytes-logs "adb -s '$DEVICE1' logcat -v time ReactNativeJS:V RNFirebaseAuth:V AndroidRuntime:E '*:S'"
+```
+
 ## 🚀 Motivation
 
 Our goal with this starter kit was to streamline the process of building React Native apps, both for our own team and for our clients. We wanted to create a resource that would allow us to create high-quality apps faster and with less effort, while ensuring that all of our projects adhere to the same code standards and architectural principles.

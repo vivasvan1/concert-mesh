@@ -1,6 +1,6 @@
 {
-  "name": "obytesapp",
-  "version": "9.0.0",
+  "name": "concertmesh",
+  "version": "0.0.1",
   "private": true,
   "packageManager": "pnpm@10.12.3",
   "repository": {
@@ -49,6 +49,8 @@
     "@expo-google-fonts/inter": "^0.4.2",
     "@expo/metro-runtime": "^6.1.2",
     "@gorhom/bottom-sheet": "^5.2.8",
+    "@react-native-firebase/app": "^24.0.0",
+    "@react-native-firebase/auth": "^24.0.0",
     "@shopify/flash-list": "2.0.2",
     "@tanstack/react-form": "^1.27.7",
     "@tanstack/react-query": "^5.90.19",
